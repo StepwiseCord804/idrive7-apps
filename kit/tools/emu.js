@@ -622,7 +622,10 @@ function build() {
     App.waiting = null;
     setStatus('building');
     let outText = '';
-    const p = App.building = spawn(PYTHON, [path.join(ROOT, 'kit', 'tools', 'build.py'), id], { cwd: ROOT });
+    // (local change, see kit/UPSTREAM: without BMW's oap-sdk, build an offline preview, which the stub runs the same)
+    const buildArgs = [path.join(ROOT, 'kit', 'tools', 'build.py'), id];
+    if (!fs.existsSync(path.join(ROOT, 'oap-sdk', 'index.js'))) buildArgs.push('--preview-only');
+    const p = App.building = spawn(PYTHON, buildArgs, { cwd: ROOT });
     p.stdout.on('data', (d) => { outText += d; });
     p.stderr.on('data', (d) => { outText += d; });
     p.on('error', (e) => { outText += String(e); });

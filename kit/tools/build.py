@@ -653,7 +653,7 @@ def build(app_id, language='en', preview_only=False):
     # --- source/ (the npm package) ---
     pkg = {
         'name': app_id, 'version': ver, 'description': spec.get('description', spec['title']),
-        'main': 'javascript/app.js', 'private': False, 'author': spec.get('vendor', 'custom'), 'license': 'UNLICENSED',
+        'main': 'javascript/app.js', 'private': False, 'author': spec.get('vendor', 'custom'), 'license': spec.get('license', 'UNLICENSED'),
         'engines': {'node': '>=8.7.0'},
         'oapAppSettings': {
             'maxDiskUsage': spec.get('maxDiskUsage', 20971520), 'cpuLimit': spec.get('cpuLimit', 60),
@@ -666,6 +666,10 @@ def build(app_id, language='en', preview_only=False):
     # impl.background runs then, without screens
     if spec.get('autostart'):
         pkg['mguAppStartType'] = 'autostart'
+    # app.json "internet": true: the Store's internet uplink (mgu-uplink) lets the app out to the internet (its deploy
+    # tool reads "mguInternet" from the installed package.json); without mgu-uplink installed and online, nothing
+    if spec.get('internet') is True:
+        pkg['mguInternet'] = True
     json.dump(pkg, open(os.path.join(src, 'package.json'), 'w', encoding='utf-8', newline='\n'), indent=2)
     json.dump(manifest, open(os.path.join(src, 'manifest.json'), 'w', encoding='utf-8', newline='\n'), indent=2)
     shutil.copy(os.path.join(KIT, 'platform', 'permissions.json'), os.path.join(src, 'permissions.json'))
@@ -708,6 +712,13 @@ def build(app_id, language='en', preview_only=False):
             shutil.copytree(p, os.path.join(src, 'javascript', 'kit', f))
         else:
             shutil.copy(p, os.path.join(src, 'javascript', 'kit', f))
+    # (local change, see kit/UPSTREAM) the app's licence (its own LICENSE, else the repository's), and the MIT
+    # notice of the kit packed in above
+    for f in ('LICENSE', 'LICENSE.MIT'):
+        own = os.path.join(adir, f)
+        p = own if f == 'LICENSE' and os.path.exists(own) else os.path.join(ROOT, f)
+        if os.path.exists(p):
+            shutil.copy(p, os.path.join(src, f))
     if missing:
         # what fit_to_unit took out: the app logs it at each start (kit/runtime/mgu.js)
         json.dump(missing, open(os.path.join(src, 'javascript', 'kit', 'missing-interfaces.json'), 'w', encoding='utf-8', newline='\n'), indent=1)

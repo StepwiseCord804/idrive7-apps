@@ -1,0 +1,31 @@
+name: swc apps
+
+# StepwiseCord804's apps (apps/swc_*): their own tests, on the head units' Node versions and a current one.
+# No SDK, renderer or car needed: the apps build as offline previews and run on the kit's stubbed head unit.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  swc-apps:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['8.16.2', '22']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node tests/test_apps.js
+      - run: node tests/test_flex.js
+      - run: node tests/test_cluster.js
+      - run: node tests/test_tasks.js
+      - run: node tests/test_karaoke.js

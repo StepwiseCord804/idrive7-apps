@@ -219,6 +219,16 @@ demo is explicit and off by default. The tune tabs of [Engine Config](apps/live_
 control / write requests once a tune is picked in Settings (*Tuning software* ships Off).
 Read each app's compatibility notes before use.
 
+**Also in this fork** (StepwiseCord804's apps, built with the same kit; ids start with `swc_`; the whole
+guide is in [docs/swc-apps.md](docs/swc-apps.md), tests in `tests/`, tools in `tools/`):
+
+| App | What it does |
+|---|---|
+| **Flex Fuel** (`swc_flex`, MIT) | Ethanol content (E%) live from the DME (MHD, bootmod3 or any flex kit that feeds it), how much E85 and pump fuel to fill for a target blend, its history. **Pull Guard**: OK / WATCH / STOP after every full-throttle pull (knock, a cylinder pulling timing, lean, rail and low pressure fuel, overboost, heat), tagged with the E%. **Station Truth**: what each station's E85 really had, worked out from the E% before and after a fill-up, the station recognised by GPS. **Send Check**: READY or WAIT for a hard pull, and why. Not run on a car yet |
+| **Cluster** (`swc_cluster`, GPL-3.0-or-later) | Your own gauges on the instrument cluster, in designs made with the Cluster designer (Circuit, Tri-dial, Sport 3D and more built in), needles animated by the cluster itself. Previewed on a computer; not run on a car yet |
+| **Karaoke** (`swc_karaoke`, GPL-3.0-or-later) | The words of the song that plays, line by line in time (synced lyrics from LRCLIB), while the car is stopped; internet through the Store's uplink. Not run on a car yet |
+| **Task Manager** (`swc_tasks`, GPL-3.0-or-later) | What uses the head unit's processor and memory, per process and per service or app, and a report as QR codes. Read only. Not run on a car yet |
+
 The driving dashboards switch to a built-in demo drive on the VM or a bench unit without vehicle data
 after 5 seconds (launch, pull through the gears, a hard stop, corners, an engine warming up from
 cold). A **DEMO** badge shows when the data isn't from the car.
