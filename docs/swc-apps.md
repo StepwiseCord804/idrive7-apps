@@ -54,9 +54,15 @@ kit that feeds the DME: **MHD**, **bootmod3** or any other. Its pages:
 - **Stations (Station Truth):** how much ethanol each station's fuel really had, measured by the car at
   every fill-up, and whether the DME pulls timing on it. See below.
 
-**Pull Guard.** With the Flex Fuel screen open, a pull starts when the pedal goes past 95 % above 2000 rpm
-(the car's own pedal and engine speed broadcasts; nothing is asked for that) and ends when the pedal stays
-under 80 % for 0.3 s. During the pull the app reads the DME over the same read-only link, in turn, as fast
+**Pull Guard.** With the Flex Fuel screen open, a pull starts when the engine makes full-load torque above
+2000 rpm and ends when it lets off. Both come from the car's own engine torque and engine speed broadcasts
+(FES `statusActualValueTorque2`, as Redline and Warm-Up read it); nothing is asked for that. The pedal broadcast
+isn't used: its scaling is unknown (Live Data's guess reads 60-96 % at a light touch, which made Pull Guard start
+and stop "pulls" at part throttle). The app learns the car's full-load torque at each engine speed (500 rpm
+bands) from the torque it sends. A pull starts at 85 % of that (and at least 250 Nm), held 0.25 s; it ends when
+torque stays under 60 % of the pull's own highest, or the revs under 1500, for 0.8 s, long enough to ride
+through a shift's torque cut. As a pull starts, Flex Fuel drops its own queued E% reads, so the pull's first
+readings aren't held up. During the pull the app reads the DME over the same read-only link, in turn, as fast
 as it answers: boost and its target, lambda and its target, rail pressure and its target, knock retard, the
 ignition angle of each cylinder, low pressure fuel, intake and charge air temperature. Pulls shorter than
 1.5 s are dropped; only readings above 2500 rpm count. A single bad reading doesn't trip a check: each one

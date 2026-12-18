@@ -188,6 +188,7 @@ mgu.run({
             read: (dids) => Promise.race([link.readMany(DME, dids, 600), new Promise((res) => setTimeout(() => res(null), 1200))]),
             file: path.join(ctx.dataDir, 'pulls.json'), log,
             context: () => sendFeed().snapshot(),           // Send Check's gates as the pull began: its lessons
+            onBegin: () => link.cancel(),                   // the E% reads still queued go: the pull's reads come first
         });
         // the car's own broadcasts start and end a pull (nothing asked); the engine unit is read only while this screen
         // shows, not in Stop all, not in the demo, and with the setting on
@@ -199,10 +200,12 @@ mgu.run({
             guard.signal(x);
             if (was !== guard.active) redraw();
         };
-        ctx.signals.watch('de.bmw.powertrain.AcceleratorPedal', '1', {
-            // 0.025 % a bit (Live Data's scaling); outside -2..102 % is no value
-            AngleAcceleratorPedal: (v) => { const x = v && Number(v.actualValueAngleAcceleratorPedal) * 0.025; if (isNum(x) && x >= -2 && x <= 102) feedGuard({ pedal: x }); },
-        }, log).then((s) => log.info('pull guard: pedal ' + (s.error ? 'not available: ' + s.error : 'subscribed')));
+        // the engine's torque starts and ends a pull (pullguard.js; the pedal broadcast's scaling is unknown): Nm as
+        // Redline and Warm-Up read it, raw x 0.5 - 1023.5, 4095 and above no value
+        ctx.signals.watch('de.bmw.infotainment.drivingexcitement.FES', '1', {
+            statusActualValueTorque2: (v) => { const r = v && Number(v.actualValueTorqueCrankshaft); if (isNum(r) && r < 4095) feedGuard({ torque: r * 0.5 - 1023.5 }); },
+        }, log).then((s) => log.info('pull guard: engine torque ' + (s.error ? 'not available: ' + s.error : 'subscribed')));
+        setInterval(() => guard.saveFull(), 5 * 60000);       // the full load it learns, kept now and then
         ctx.signals.watch('de.bmw.infotainment.vehicle.CDS', '1', {
             statusEngineSpeed2: (v) => { const r = v && Number(v.actualValueRPMEngineCrankshaft); if (isNum(r) && r !== 65535) feedGuard({ rpm: r * 0.25 }); },
             // oil and coolant, as Warm-Up reads them (+ -48, 255 none): Send Check
@@ -626,7 +629,7 @@ mgu.run({
                 cv.text('keep it pinned · ' + (guard.pull ? guard.pull.frames.length : 0) + ' readings so far', 48, G.TOP + 220, 24, t.dim);
             } else if (!last) {
                 cv.text('No pull yet', 48, G.TOP + 130, 40, t.text, { font: 'bold' });
-                ['With this screen open, floor it (pedal over 95 %) above 2000 rpm,', 'in 3rd or 4th on a clear road, then lift: the engine unit is read', 'through the pull and the verdict shows here: knock, a cylinder',
+                ['With this screen open, floor it above 2000 rpm (full-load torque),', 'in 3rd or 4th on a clear road, then lift: the engine unit is read', 'through the pull and the verdict shows here: knock, a cylinder',
                     'pulling timing, lean, rail and low pressure fuel, overboost, heat.',
                     settings.get('pullGuard') === false ? 'Pull Guard is off (Settings).' : link.available ? '' : 'Waiting for the diagnostic link.']
                     .forEach((l, i) => cv.text(l, 48, G.TOP + 180 + i * 32, 21, i === 4 ? t.warn : t.dim, { literal: true }));

@@ -534,31 +534,60 @@ test('pull guard: a clean pull is OK; each check finds its fault, worst first', 
     eq(v((rpm) => (rpm < 2500 ? { knock: 7, lam: 0.95 } : {})).level, 'ok');
     eq(PG.evaluate(pgFrames().slice(0, 2)).level, 'unknown', 'too few readings');
 });
-test('pull guard: the pedal floored above 2000 rpm reads the engine unit in turns; let go: the verdict, kept with E%', async () => {
+test('pull guard: full-load torque above 2000 rpm reads the engine unit in turns (queued reads dropped first); torque down: the verdict, kept with E%', async () => {
     let t = 0, rpm = 3000;
-    const asked = [], f = memFs();
-    const read = (dids) => { asked.push(dids); return new Promise((res) => setImmediate(() => res(pgReply(dids, pgClean(rpm, { rail: 24 }))))); };
-    const g = new PG.PullGuard({ read, now: () => t, file: '/pulls.json', fs: f });
+    const asked = [], f = memFs(), order = [];
+    const read = (dids) => { order.push('read'); asked.push(dids); return new Promise((res) => setImmediate(() => res(pgReply(dids, pgClean(rpm, { rail: 24 }))))); };
+    const g = new PG.PullGuard({ read, now: () => t, file: '/pulls.json', fs: f, onBegin: () => order.push('begin') });
     g.e = { value: 31.4, source: 'RAM' };
-    g.signal({ pedal: 100, rpm: 1500 });
+    g.signal({ torque: 480, rpm: 1500 }); t += 300; g.signal({ torque: 480, rpm: 1500 });
     eq(g.active, false, 'under 2000 rpm: no pull');
-    g.signal({ pedal: 100, rpm: 3000 });
+    g.signal({ torque: 480, rpm: 3000 });
+    eq(g.active, false, 'not yet: held ' + PG.START_MS + ' ms first');
+    t += PG.START_MS; g.signal({ torque: 490, rpm: 3000 });
     eq(g.active, true);
-    for (let k = 0; k < 40; k++) { t += 60; rpm += 75; g.signal({ rpm }); await new Promise((res) => setImmediate(res)); await new Promise((res) => setImmediate(res)); }
-    g.signal({ pedal: 40 }); t += 350; g.signal({ pedal: 40 });
-    eq(g.active, false, 'let go: ended');
+    eq(order.slice(0, 2), ['begin', 'read'], 'the app\'s queued reads go before the first');
+    for (let k = 0; k < 40; k++) {
+        t += 60; rpm += 75;
+        // an upshift halfway: torque cut to 150 Nm for 400 ms does not end the pull
+        g.signal({ rpm, torque: k >= 20 && k < 27 ? 150 : 500 });
+        await new Promise((res) => setImmediate(res)); await new Promise((res) => setImmediate(res));
+    }
+    eq(g.active, true, 'a shift\'s torque cut is ridden through');
+    g.signal({ torque: 60 }); t += PG.END_MS; g.signal({ torque: 60 });
+    eq(g.active, false, 'lifted: ended');
     ok(asked[0] === PG.GROUP_A && asked[1] === PG.GROUP_B && asked.indexOf(PG.GROUP_C) === 7, 'A, B, A ... C every 4th round');
     const p = g.last;
-    eq([p.level, p.e, p.eSource], ['stop', 31, 'RAM']);
+    eq([p.level, p.e, p.eSource, p.nm], ['stop', 31, 'RAM', 500]);
     ok(/rail pressure 20 % under/.test(p.reasons[0].text), p.reasons[0].text);
     ok(p.n >= 20 && p.rpm1 > 5500 && p.trace.length && p.trace.length <= 60, p.n + ' readings, to ' + p.rpm1);
-    // kept: read again by a new guard
+    // kept, with the full load it learned: read again by a new guard
     const g2 = new PG.PullGuard({ read, now: () => t, file: '/pulls.json', fs: f });
     eq(g2.history.length, 1); eq(g2.last.level, 'stop');
+    ok(g2.full[6] >= 490, 'full load at 3000-3499 rpm learned: ' + g2.full[6]);
     // a short stab (under 1.5 s) isn't a pull
-    g2.signal({ pedal: 100, rpm: 3000 }); t += 600; g2.signal({ pedal: 10 }); t += 400; g2.signal({ pedal: 10 });
+    g2.signal({ torque: 480, rpm: 3000 }); t += 300; g2.signal({ torque: 480, rpm: 3000 }); t += 300; g2.signal({ torque: 50 }); t += PG.END_MS; g2.signal({ torque: 50 });
     await new Promise((res) => setTimeout(res, 20));
     eq(g2.history.length, 1, 'a short one not kept');
+});
+
+test('pull guard: part throttle never starts a pull, also once the full load is known (the pedal broadcast misled it)', () => {
+    let t = 0;
+    const g = new PG.PullGuard({ read: () => Promise.resolve(null), now: () => t, file: null });
+    // cruising and brisk part throttle under 250 Nm: nothing
+    for (let k = 0; k < 50; k++) { t += 100; g.signal({ rpm: 2200 + k * 20, torque: 120 + (k % 10) * 12 }); }
+    eq(g.active, false, 'part throttle');
+    // full load learned at 3000-3499 rpm: 520 Nm; then 300 Nm there is part throttle (under 85 %), not a pull
+    g.full[6] = 520;
+    for (let k = 0; k < 10; k++) { t += 100; g.signal({ rpm: 3200, torque: 300 }); }
+    eq(g.active, false, '300 of 520 Nm');
+    eq(Math.round(g.startAt()), 442);
+    for (let k = 0; k < 5; k++) { t += 100; g.signal({ rpm: 3200, torque: 450 }); }
+    eq(g.active, true, '450 of 520 Nm, held');
+    // a spike of the signal isn't learned as full load
+    const h = new PG.PullGuard({ read: () => Promise.resolve(null), now: () => t, file: null });
+    h.signal({ rpm: 4000, torque: 100 }); h.signal({ rpm: 4000, torque: 900 });
+    ok(!(h.full[8] > 100), 'spike not learned: ' + h.full[8]);
 });
 
 /* ---------- Station Truth (stations.js) ---------- */
@@ -734,7 +763,7 @@ test('send check: lessons from the pulls that kept the checks, the most telling 
     // Pull Guard: the context as the pull began, kept in its record
     const f = memFs(); let t = 0;
     const g = new PG.PullGuard({ read: () => new Promise((res) => setImmediate(() => res(null))), now: () => t, file: '/p.json', fs: f, context: () => ({ oil: 'wait' }) });
-    g.signal({ pedal: 100, rpm: 3000 }); t += 2000; g.signal({ pedal: 10, rpm: 5000 }); t += 400; g.signal({ pedal: 10 });
+    g.signal({ torque: 480, rpm: 3000 }); t += 300; g.signal({ torque: 480, rpm: 3000 }); t += 2000; g.signal({ torque: 40, rpm: 5000 }); t += 900; g.signal({ torque: 40 });
     await new Promise((res) => setTimeout(res, 20));
     eq(g.last.ctx, { oil: 'wait' });
 });
