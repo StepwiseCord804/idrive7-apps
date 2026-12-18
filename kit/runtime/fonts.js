@@ -25,16 +25,27 @@ function family(name) {
 }
 
 /** Smallest baked size >= requested (downscaling looks better), else largest. */
+// any character of the three below at all (one test for the Latin text most calls draw)
+const SUPPLEMENT = /[\u0400-\u04ff\u1100-\u11ff\u3000-\u9fff\ua960-\ua97f\uac00-\ud7ff\uff00-\uffef]/;
 function get(name, size, text) {
     // Shared supplemental atlases avoid duplicating glyphs in every numeric size.
-    if (text && /[\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\uac00-\ud7ff]/.test(text)) name = 'korean';
-    else if (text && /[\u3000-\u9fff\uff00-\uffef]/.test(text)) name = 'cjk';
-    else if (text && /[\u0400-\u04ff]/.test(text)) name = 'cyrillic';
+    if (text && SUPPLEMENT.test(text)) {
+        if (/[\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\uac00-\ud7ff]/.test(text)) name = 'korean';
+        else if (/[\u3000-\u9fff\uff00-\uffef]/.test(text)) name = 'cjk';
+        else if (/[\u0400-\u04ff]/.test(text)) name = 'cyrillic';
+    }
     const fam = family(name) || family('label');
     if (!fam) return null;
-    let best = null;
-    for (const f of fam) if (f.size >= size && (!best || f.size < best.size)) best = f;
-    if (!best) best = fam[fam.length - 1];
+    // the pick for a size is kept per family (a frame asks for the same few sizes again and again)
+    const picks = fam._picks || (fam._picks = new Map());
+    let best = picks.get(size);
+    if (best === undefined) {
+        best = null;
+        for (const f of fam) if (f.size >= size && (!best || f.size < best.size)) best = f;
+        if (!best) best = fam[fam.length - 1];
+        if (picks.size >= 256) picks.clear();
+        picks.set(size, best);
+    }
     if (!best.alpha) best.alpha = zlib.inflateSync(Buffer.from(best._alpha, 'base64'));
     return best;
 }
@@ -85,10 +96,27 @@ function piece(f, cp) {
 /** Whether a family's atlas is there (get() falls back to 'label' for one that isn't). */
 function has(name) { return !!family(name); }
 
+/** The code point at s[i] (a surrogate pair read as one, as for...of does) */
+function codeAt(s, i, n) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < n) {
+        const lo = s.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) return (c - 0xd800) * 0x400 + lo - 0xdc00 + 0x10000;
+    }
+    return c;
+}
+
 function measure(f, s) {
+    // by index, not for...of: no string made per character (the same characters, the same sum)
     let w = 0;
-    for (const ch of s) { const g = f.glyphs[ch.codePointAt(0)] || f.glyphs[63]; if (g) w += g[6]; }
+    const glyphs = f.glyphs, q = glyphs[63], n = s.length;
+    for (let i = 0; i < n;) {
+        const cp = codeAt(s, i, n);
+        i += cp > 0xffff ? 2 : 1;
+        const g = glyphs[cp] || q;
+        if (g) w += g[6];
+    }
     return w;
 }
 
-module.exports = { get, has, measure, piece, PIECE_H };
+module.exports = { get, has, measure, piece, codeAt, PIECE_H };

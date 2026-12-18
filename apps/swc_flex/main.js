@@ -108,7 +108,7 @@ mgu.run({
             reader.sources = SOURCES; reader.reprobe();
         }
         if (!SET_RAM && finder.status().found) setRam(finder.status().found);
-        let findTimer = null;
+        let findTimer = null, findPending = false;
         /** a scan soon after the value set by hand changed (the driver has just read the gauge) */
         function findSoon() {
             if (SET_RAM || finder.status().found || settings.get('source') !== 'manual') return;
@@ -116,6 +116,8 @@ mgu.run({
             findTimer = setTimeout(async () => {
                 findTimer = null;
                 if (panic || demo() || !link.available) return;
+                // only while the screen shows (the app's rule): left before the scan, it runs when the screen is back
+                if (!shown) { findPending = true; return; }
                 const st = await finder.scan(num('manualE', 10));
                 if (st.found) {
                     setRam(st.found);
@@ -185,7 +187,12 @@ mgu.run({
         setInterval(() => { if (parked.moving()) stations.drive(10000); }, 10000);
         const guard = new PG.PullGuard({
             // (one request at a time on the link, as every read; never longer than 1.2 s)
-            read: (dids) => Promise.race([link.readMany(DME, dids, 600), new Promise((res) => setTimeout(() => res(null), 1200))]),
+            // (a request still queued when the 1.2 s are up is dropped, so it can't hold up the pull's next read)
+            read: (dids) => {
+                let timer = null;
+                const late = new Promise((res) => { timer = setTimeout(() => { link.cancel(); res(null); }, 1200); });
+                return Promise.race([link.readMany(DME, dids, 600).then((r) => { clearTimeout(timer); return r; }), late]);
+            },
             file: path.join(ctx.dataDir, 'pulls.json'), log,
             context: () => sendFeed().snapshot(),           // Send Check's gates as the pull began: its lessons
             onBegin: () => link.cancel(),                   // the E% reads still queued go: the pull's reads come first
@@ -195,7 +202,9 @@ mgu.run({
         const guardOn = () => settings.get('pullGuard') !== false && shown && !panic && !demo() && link.available;
         const feedGuard = (x) => {
             guard.enabled = guardOn();
-            if (!guard.active) { const r = reading(); guard.e = r ? { value: r.value, source: r.source } : null; }
+            // (the E% kept with a pull that may start now: none can while Pull Guard is off, e.g. the screen hidden;
+            // signal() below still runs, so the full load is learned as before)
+            if (!guard.active && guard.enabled) { const r = reading(); guard.e = r ? { value: r.value, source: r.source } : null; }
             const was = guard.active;
             guard.signal(x);
             if (was !== guard.active) redraw();
@@ -298,6 +307,7 @@ mgu.run({
             shown = on;
             watchTyres(on);
             if (!on && guard.active) guard.end(Date.now());     // (the screen went: the pull's reading stops, what it has counts)
+            if (on && findPending) { findPending = false; findSoon(); }
             if (on) { if (!timer) timer = setTimeout(tick, 0); } else {
                 if (timer) { clearTimeout(timer); timer = null; }
                 link.cancel();

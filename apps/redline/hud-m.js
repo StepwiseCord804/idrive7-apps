@@ -12,7 +12,7 @@
  *   dial  after E60 M5 (2005-10): a 3/4 dial round the gear, green / orange advance warning / red,
  *         a readout bottom right in the dial's orange-red
  */
-const { withAlpha } = require('./kit/canvas');
+const { Canvas, rgba, withAlpha } = require('./kit/canvas');
 const Theme = require('./hud-theme');
 const isNum = (x) => typeof x === 'number' && isFinite(x);
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
@@ -245,6 +245,51 @@ function drawArc(cv, f, layer, h) {
 // kr the knee's radius
 // (the climb a little short of 2,000 rpm, so the 2 sits under the flat clear of it, as on the G80)
 // rt: where the band starts under the rail's top edge (the rail 2.4 px, then a 0.9 px gap, as on the glass)
+/*
+ * Shapes drawn the same every frame, only their colour changing (Pill's panel and ring track, Ramp's whole band pieces):
+ * the canvas's own drawing of the shape is done once with its blends recorded (pixel, coverage), and each frame blends
+ * from that list with the canvas's own maths (Canvas._blend), in the same order: the same pixels without the shape's
+ * per-pixel maths (Pill's panel was over two thirds of its frame, Ramp's band pieces a quarter of its). Any other
+ * surface (the screen's scaled preview) draws as before.
+ */
+const covCache = new Map();
+function covOf(key, w, h, draw) {
+    let m = covCache.get(key);
+    if (!m) {
+        const idx = [], cov = [], probe = new Canvas(w, h);
+        probe._blend = (x, y, c, k) => { if (x >= 0 && y >= 0 && x < w && y < h) { idx.push(y * w + x); cov.push(k); } };
+        draw(probe, '#ffffff');
+        m = { idx: Int32Array.from(idx), cov: Float64Array.from(cov) };
+        if (covCache.size >= 64) covCache.clear();          // (keys per layout and rev range: a handful in use)
+        covCache.set(key, m);
+    }
+    return m;
+}
+const px4 = new Uint8Array(4), px32 = new Uint32Array(px4.buffer);
+/** draw(cv, c) for a shape that is the same every frame; key: the shape (its size and place). */
+function fixedShape(cv, key, c, draw) {
+    if (!(cv instanceof Canvas) || cv._blend !== Canvas.prototype._blend) { draw(cv, c); return; }
+    const m = covOf(key + '|' + cv.w + 'x' + cv.h, cv.w, cv.h, draw);
+    c = rgba(c);
+    const d = cv.d, u32 = new Uint32Array(d.buffer, d.byteOffset, d.length >> 2), idx = m.idx, cov = m.cov, n = idx.length;
+    const c0 = c[0], c1 = c[1], c2 = c[2], ca = c[3] / 255;
+    // a fully covered pixel over a clear one (all of the panel at first): _blend's result worked out once
+    let full = -1;
+    { const sa = ca * 1, oa = sa + 0 * (1 - sa), k = 0 * (1 - sa); if (sa > 0 && oa > 0) { px4[0] = (c0 * sa + 0 * k) / oa; px4[1] = (c1 * sa + 0 * k) / oa; px4[2] = (c2 * sa + 0 * k) / oa; px4[3] = oa * 255; full = px32[0]; } }
+    for (let j = 0; j < n; j++) {
+        const p = idx[j], cj = cov[j];
+        if (cj === 1 && full !== -1 && u32[p] === 0) { u32[p] = full; continue; }
+        const sa = ca * cj;
+        if (sa <= 0) continue;
+        const i = p * 4, da = d[i + 3] / 255, oa = sa + da * (1 - sa);
+        if (oa <= 0) continue;
+        const k = da * (1 - sa);
+        d[i] = (c0 * sa + d[i] * k) / oa;
+        d[i + 1] = (c1 * sa + d[i + 1] * k) / oa;
+        d[i + 2] = (c2 * sa + d[i + 2] * k) / oa;
+        d[i + 3] = oa * 255;
+    }
+}
 const RP = { x0: 38, y0: 72, kx: 90, ky: 22, x1: 372, rt: 4.4, ft: 9, kr: 44 };
 const RC = { line: '#f4f1e6', fill: '#f4f1e6', yellow: '#ffd84a', red: '#ff4636', text: '#f4f1e6' };
 // the lights over the flat part: 8 bars (the last twice as wide), leaning right by slant
@@ -428,16 +473,20 @@ function rNeedlePiece(cv, all, s0, s1, open, c) {
         // NEEDLE_OPEN, a hair beside a mark's split, is only w / NEEDLE_OPEN of its height and grows as it widens)
         const L = open * st / NEEDLE_STEPS;
         if (L > s1 - s0 + 1e-9) { ss.forEach((v, j) => { d[j] += (D1 - base) / NEEDLE_STEPS; }); continue; }
-        const bars = [s0].concat(inside(s0, s1 - L), [s1 - L]).map((a) => {
+        // (plain loops, no arrays per bar: the same sums, it ran for every frame the revs moved)
+        const ba = [s0].concat(inside(s0, s1 - L), [s1 - L]), nb = ba.length, be = new Float64Array(nb);
+        for (let q = 0; q < nb; q++) {
+            const a = ba[q];
             let e = Math.max(P(a), P(a + L));
-            inside(a, a + L).forEach((u) => { e = Math.max(e, P(u)); });
-            return [a, e];
-        });
-        ss.forEach((v, j) => {
+            for (let i = Math.floor(a / h) + 1; i * h < a + L - 1e-9; i++) e = Math.max(e, P(i * h));
+            be[q] = e;
+        }
+        for (let j = 0; j < ss.length; j++) {
+            const v = ss[j];
             let t = Infinity;
-            bars.forEach((b) => { if (b[0] <= v + 1e-9 && v <= b[0] + L + 1e-9) t = Math.min(t, b[1]); });
+            for (let q = 0; q < nb; q++) if (ba[q] <= v + 1e-9 && v <= ba[q] + L + 1e-9) t = Math.min(t, be[q]);
             d[j] += (t === Infinity ? P(v) : t) / NEEDLE_STEPS;
-        });
+        }
     }
     const tp = ss.map((v, j) => rNPt(v, Math.min(D1, base + d[j]))), bt = ss.map((v) => rNPt(v, D1));
     if (cv.fill) { cv.fill(tp.concat(bt.reverse()), c, true); return; }
@@ -454,7 +503,10 @@ function rBand(cv, s0, s1, max, c) {
         const a = Math.max(s0, i === 0 ? ms[0].s + reachOf(ms[0]) + RD.gap : ms[i].s + RD.split);
         const b = Math.min(s1, i === ms.length - 2 ? ms[i + 1].s - reachOf(ms[i + 1]) - RD.gap : ms[i + 1].s - RD.split);
         // (b is clear of the end cup's tab as it was of its old place)
-        if (b > a) rShape(cv, rSamples(ms, a, b), top, () => D1, c);
+        if (!(b > a)) continue;
+        const draw = (t, col) => rShape(t, rSamples(ms, a, b), top, () => D1, col);
+        // a whole piece (not cut by s0 / s1) is the same shape every frame
+        if (a > s0 && b < s1 && cv.fill) fixedShape(cv, 'ramp-band|' + max + '|' + i + '|' + a + '|' + b, c, draw); else draw(cv, c);
     }
 }
 
@@ -742,6 +794,8 @@ function pillMeter(cv, bar, P, layer) {
     if (vx < z - 1.5) cv.roundRect(vx, PL.my, z - 1 - vx, PL.mh, PL.mh / 2, P.low);
     else if (vx > z + 1.5) cv.roundRect(z + 1, PL.my, vx - z - 1, PL.mh, PL.mh / 2, bar.v >= 0.85 * hi ? P.warm || P.mid : P.text);
 }
+const pillPanel = (cv, c) => cv.roundRect(PL.x, PL.y, PL.w, PL.h, PL.h / 2, c);
+const pillTrack = (cv, c) => cv.arc(PL.gx, PL.gy, PL.r0, PL.r1, 0, 360, c);
 function drawPill(cv, f, layer, h) {
     // all of it on the moving layer: the panel's colour follows the revs (the static layer would cover nothing)
     if (layer === 'bg') return;
@@ -753,12 +807,12 @@ function drawPill(cv, f, layer, h) {
     const count = o.lights && isNum(d.rpm) ? clamp((d.rpm - cue.from) / Math.max(1, cue.at - cue.from), 0, 1) : 0;
     const solid = fl && f.blink;
     const panel = solid ? withAlpha(PC.red, 0.92) : fl ? withAlpha(PC.panel, 0.7) : withAlpha(mixHex(PC.panel, PC.red, count), 0.7 + 0.15 * count);
-    cv.roundRect(PL.x, PL.y, PL.w, PL.h, PL.h / 2, panel);
+    fixedShape(cv, 'pill-panel', panel, pillPanel);
     // the ring round the gear: a faint track, filled round from the top with the revs to the redline
     // (the light style's first colour, its middle one through the count-in, the flash's at the shift point)
     const ringCol = fl ? flashCol : isNum(d.rpm) && d.rpm >= cue.from ? h.lightCol(o.lightStyle, P, 0.5) : h.lightCol(o.lightStyle, P, 0);
     if (o.bar !== false && !solid) {
-        cv.arc(PL.gx, PL.gy, PL.r0, PL.r1, 0, 360, withAlpha(PC.ring, o.dim ? 0.18 : 0.1));
+        fixedShape(cv, 'pill-track', withAlpha(PC.ring, o.dim ? 0.18 : 0.1), pillTrack);
         if (isNum(d.rpm) && d.rpm > 50) {
             const a = 360 * clamp(d.rpm / Math.max(1, f.redline), 0, 1);
             const pop = burstOn(f.chip, 300) ? chipCol(f.chip, P) : null;

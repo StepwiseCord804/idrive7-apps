@@ -25,7 +25,7 @@ function rgba(c) {
 }
 function mix(a, b, t) {
     a = rgba(a); b = rgba(b);
-    return [0, 1, 2, 3].map((i) => Math.round(a[i] + (b[i] - a[i]) * t));
+    return [Math.round(a[0] + (b[0] - a[0]) * t), Math.round(a[1] + (b[1] - a[1]) * t), Math.round(a[2] + (b[2] - a[2]) * t), Math.round(a[3] + (b[3] - a[3]) * t)];
 }
 function withAlpha(c, a) { const v = rgba(c); return [v[0], v[1], v[2], Math.round(a * 255)]; }
 
@@ -45,11 +45,25 @@ function ramp(stops, f) {
     return mix(stops[i], stops[i + 1], x - i);
 }
 const RAD = Math.PI / 180;
+const LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+/**
+ * A 32-bit view of a canvas's pixels (one word a pixel), kept while .d is the same array. Signed words: an opaque
+ * pixel (alpha byte 255) is a negative number that V8 keeps a small integer, where as an unsigned one it is a boxed
+ * double (Node 8 then allocates one a pixel). The bits are the same.
+ */
+function words32(cv) {
+    const d = cv.d;
+    if (cv._d32 && cv._d32src === d) return cv._d32;
+    if (d.byteOffset % 4 || d.length % 4) return null;
+    cv._d32src = d;
+    return (cv._d32 = new Int32Array(d.buffer, d.byteOffset, d.length >> 2));
+}
 
 class Canvas {
     constructor(w, h) {
         this.w = w | 0; this.h = h | 0;
         this.d = new Uint8Array(this.w * this.h * 4);
+        this._d32 = null; this._d32src = null;
     }
 
     clear(c) {
@@ -88,6 +102,8 @@ class Canvas {
         x = Math.round(x); y = Math.round(y);
         const sw = src.w, d = this.d, s = src.d;
         const x0 = Math.max(0, x), y0 = Math.max(0, y), x1 = Math.min(this.w, x + sw), y1 = Math.min(this.h, y + src.h);
+        const s32 = LE ? words32(src) : null, d32 = s32 ? words32(this) : null;
+        if (d32) return this._blit32(s32, d32, s, d, sw, x, y, x0, y0, x1, y1);
         const px = [0, 0, 0, 255];
         for (let py = y0; py < y1; py++) {
             let si = ((py - y) * sw + (x0 - x)) * 4, di = (py * this.w + x0) * 4;
@@ -104,6 +120,49 @@ class Canvas {
                 }
                 px[0] = s[si]; px[1] = s[si + 1]; px[2] = s[si + 2]; px[3] = a;
                 this._blend(qx, py, px, 1);
+            }
+        }
+        return this;
+    }
+
+    /**
+     * blit() a pixel a 32-bit word (little-endian: alpha is the top byte). A run of opaque pixels is copied as a
+     * block (one native copy for a long run, e.g. a background layer), a clear pixel skipped on one read. A
+     * translucent one is blended with the same sums as blit()'s byte loop, and the result kept with the two words
+     * it came from: the next pixel with the same layer pixel over the same background pixel (a panel over a plain
+     * or vertically graded background: most of a row) gets that word again without the sums. Same bytes.
+     */
+    _blit32(s32, d32, s, d, sw, x, y, x0, y0, x1, y1) {
+        const W = this.w, px = [0, 0, 0, 255];
+        let lastS = 0, lastD = 0, lastO = 0, have = false;
+        for (let py = y0; py < y1; py++) {
+            const sRow = (py - y) * sw - x, dRow = py * W;
+            let qx = x0;
+            while (qx < x1) {
+                const si = sRow + qx, di = dRow + qx, sv = s32[si], a = sv >>> 24;
+                if (a === 0) { qx++; continue; }
+                if (a === 255) {
+                    let e = si + 1;
+                    const end = sRow + x1;
+                    while (e < end && s32[e] >>> 24 === 255) e++;
+                    const len = e - si;
+                    if (len >= 16) d32.set(s32.subarray(si, e), di);
+                    else for (let k = 0; k < len; k++) d32[di + k] = s32[si + k];
+                    qx += len;
+                    continue;
+                }
+                const dv = d32[di];
+                if (have && sv === lastS && dv === lastD) { d32[di] = lastO; qx++; continue; }
+                const b = si * 4, i = di * 4;
+                if (d[i + 3] === 255) {
+                    const sa = a / 255, k = 1 - sa;
+                    d[i] = s[b] * sa + d[i] * k; d[i + 1] = s[b + 1] * sa + d[i + 1] * k; d[i + 2] = s[b + 2] * sa + d[i + 2] * k;
+                } else {
+                    px[0] = s[b]; px[1] = s[b + 1]; px[2] = s[b + 2]; px[3] = a;
+                    this._blend(qx, py, px, 1);
+                }
+                lastS = sv; lastD = dv; lastO = d32[di]; have = true;
+                qx++;
             }
         }
         return this;
@@ -306,10 +365,22 @@ class Canvas {
         const y0 = Math.max(0, Math.floor(by0 - 1)), y1 = Math.min(this.h, Math.ceil(by1 + 1));
         const mid = ((a0 + a1) / 2) * RAD, half = ((a1 - a0) / 2) * RAD;
         const skipOf = opts && opts.skip;
+        const opaque = c[3] === 255, d = this.d, W = this.w;
+        // Per row only the pixels within r1 + 1 of the centre (and, for a ring, not inside r0 - 1) can be drawn; the
+        // run of them is worked out once a row, widened by a pixel each side, and the pixels outside it were skipped
+        // by the distance test anyway. Within it every pixel is worked out exactly as before.
+        const ro = r1 + 2, ri = r0 - 2;
         for (let py = y0; py < y1; py++) {
             const dy = py + 0.5 - cy, sk = skipOf ? skipOf(py) : null;
+            const ho = ro * ro - dy * dy;
+            if (!(ho >= 0)) continue;
+            const wo = Math.sqrt(ho), xa = Math.max(x0, Math.floor(cx - wo - 0.5)), xb = Math.min(x1, Math.ceil(cx + wo - 0.5) + 1);
+            const hi = ri > 0 ? ri * ri - dy * dy : -1, wi = hi > 0 ? Math.sqrt(hi) : 0;
+            // the hole: pixels strictly inside it (whole pixels, a pixel of margin) are left out
+            const ha = hi > 0 ? Math.ceil(cx - wi - 0.5) + 1 : 0, hb = hi > 0 ? Math.floor(cx + wi - 0.5) : -1;
             let si = 0;
-            for (let px = x0; px < x1; px++) {
+            for (let px = xa; px < xb; px++) {
+                if (px >= ha && px < hb) { px = hb - 1; continue; }
                 if (sk) {
                     while (si < sk.length && sk[si][1] <= px) si++;
                     if (si < sk.length && px >= sk[si][0]) { px = sk[si][1] - 1; continue; }
@@ -319,9 +390,11 @@ class Canvas {
                 if (dd > r1 + 1 || dd < r0 - 1) continue;
                 let cov = clamp01(r1 - dd + 0.5) * (r0 > 0 ? clamp01(dd - r0 + 0.5) : 1);
                 if (cov <= 0) continue;
+                let at = 0;
+                if (!full || lut) at = Math.atan2(dx, -dy);
                 if (!full) {
                     // angle of the pixel, measured relative to the sector middle
-                    let ang = Math.atan2(dx, -dy) - mid;
+                    let ang = at - mid;
                     while (ang > Math.PI) ang -= 2 * Math.PI;
                     while (ang < -Math.PI) ang += 2 * Math.PI;
                     const outside = (Math.abs(ang) - half) * Math.max(dd, 1);   // px beyond the edge
@@ -338,12 +411,14 @@ class Canvas {
                     if (lut) {
                         // angle travelled from rampFrom in the ramp's direction (0..360)
                         const span = Math.abs(rs);
-                        let da = (Math.atan2(dx, -dy) / RAD - rf) * (rs < 0 ? -1 : 1);
+                        let da = (at / RAD - rf) * (rs < 0 ? -1 : 1);
                         da = ((da % 360) + 360) % 360;
                         if (da > span + (360 - span) / 2) da -= 360;            // just before the start
                         c = lut[Math.round(clamp01(da / span) * 64)];
                     }
-                    this._blend(px, py, c, cov);
+                    // fully covered by an opaque colour: what _blend works out (sa = 1) written directly
+                    if (cov === 1 && (lut ? c[3] === 255 : opaque)) { const i = (py * W + px) * 4; d[i] = c[0]; d[i + 1] = c[1]; d[i + 2] = c[2]; d[i + 3] = 255; }
+                    else this._blend(px, py, c, cov);
                 }
             }
         }
@@ -386,12 +461,43 @@ class Canvas {
             if (l > 1e-6) { const nx = -ey / l * s, ny = ex / l * s; E.push([nx, ny, -(nx * a[0] + ny * a[1])]); }
             x0 = Math.min(x0, a[0]); x1 = Math.max(x1, a[0]); y0 = Math.min(y0, a[1]); y1 = Math.max(y1, a[1]);
         }
+        // Per row, only the pixels between the edges are visited: each edge's term is linear in x, so the run where
+        // every term is above 0 is worked out once a row (widened by a pixel each side; the pixels outside it had
+        // coverage 0). The coverage sums are the same as per pixel, term by term, so the pixels are the same.
+        const ne = E.length, opaque = c[3] === 255, d = this.d, W = this.w;
+        const bx0 = Math.max(0, Math.floor(x0) - 1), bx1 = Math.min(W, Math.ceil(x1) + 1);
+        const rowB = new Float64Array(ne), d32 = LE && !opaque ? words32(this) : null;
+        let lastD = 0, lastO = 0, have = false;
         for (let py = Math.max(0, Math.floor(y0) - 1); py < Math.min(this.h, Math.ceil(y1) + 1); py++) {
-            for (let px = Math.max(0, Math.floor(x0) - 1); px < Math.min(this.w, Math.ceil(x1) + 1); px++) {
-                const qx = px + 0.5, qy = py + 0.5;
+            const qy = py + 0.5;
+            let lo = bx0, hi = bx1, empty = false;
+            for (let k = 0; k < ne; k++) {
+                const e = E[k], nx = e[0], b = e[1] * qy;
+                rowB[k] = b;
+                // the term nx * (px + 0.5) + b + c + 0.5 is > 0 only on one side of px = edge
+                const r = b + e[2] + 0.5;
+                if (nx > 0) { const at = Math.floor(-r / nx - 0.5) - 1; if (at > lo) lo = at; }
+                else if (nx < 0) { const at = Math.ceil(-r / nx - 0.5) + 2; if (at < hi) hi = at; }
+                else if (!(r > 0)) { empty = true; break; }
+            }
+            if (empty || !(lo < hi)) continue;
+            if (lo < bx0) lo = bx0;
+            if (hi > bx1) hi = bx1;
+            for (let px = lo; px < hi; px++) {
+                const qx = px + 0.5;
                 let cov = 1;
-                for (let k = 0; k < E.length && cov > 0; k++) cov *= clamp01(E[k][0] * qx + E[k][1] * qy + E[k][2] + 0.5);
-                if (cov > 0) this._blend(px, py, c, cov);
+                for (let k = 0; k < ne && cov > 0; k++) { const e = E[k]; cov *= clamp01(e[0] * qx + rowB[k] + e[2] + 0.5); }
+                if (cov > 0) {
+                    // fully covered by an opaque colour: what _blend works out (sa = 1) written directly
+                    if (cov === 1 && opaque) { const i = (py * W + px) * 4; d[i] = c[0]; d[i + 1] = c[1]; d[i + 2] = c[2]; d[i + 3] = 255; }
+                    else if (cov === 1 && d32) {
+                        // fully covered by a translucent colour: the result only depends on the pixel under it, so a
+                        // run over the same background pixel (a plain or vertically graded background) reuses it
+                        const j = py * W + px, dv = d32[j];
+                        if (have && dv === lastD) d32[j] = lastO;
+                        else { this._blend(px, py, c, 1); lastD = dv; lastO = d32[j]; have = true; }
+                    } else this._blend(px, py, c, cov);
+                }
             }
         }
         return this;

@@ -422,6 +422,8 @@ async function runRedline(ctx) {
         function shareShift(force) {
             const d = car.data();
             if (d.demo) return;
+            // between the once-a-second writes nothing is built (this runs on every sample)
+            if (!force && !shiftShare.due()) return;
             const pts = {};
             [1, 2, 3, 4, 5, 6, 7, 8].forEach((g) => { pts[g] = normalShift(g); });
             const sp = G.isNum(d.gear) && d.gear > 0 ? shiftPoint(d.oil, d.gear) : null;

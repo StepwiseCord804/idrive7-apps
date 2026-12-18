@@ -785,9 +785,20 @@ class Display {
         this._keep(name, r, softImage);
         // an HMI popup covers the screen the kit runs: the HMI's image stays plain (_lost) meanwhile
         if (this.ownable() && !this.blocked && this.gpu.visible === false && this.ui.isVisible(this.screen.name)) return Promise.resolve();
-        const cv = new Canvas(r.w, r.h);
-        play(r.words(), cv);
-        return softImage(name, cv);
+        play(r.words(), this._softCanvas(name, r.w, r.h));
+        return softImage(name, this.softCv.get(name));
+    }
+
+    /**
+     * The canvas a software frame is played into: one per image, kept from frame to frame and cleared (a new 1600 x 520
+     * canvas is 3.3 MB to allocate and collect each frame). What takes it (mgu.js Ui._image) encodes it and keeps its
+     * pixels at once; one still waiting there is the newest frame either way.
+     */
+    _softCanvas(name, w, h) {
+        if (!this.softCv) this.softCv = new Map();
+        let cv = this.softCv.get(name);
+        if (!cv || cv.w !== w || cv.h !== h) { cv = new Canvas(w, h); this.softCv.set(name, cv); } else cv.d.fill(0);
+        return cv;
     }
 
     /** Send a frame to the renderer (skipped when identical to the last one, within a second). */
@@ -799,7 +810,11 @@ class Display {
         if (!force && this.lastWords && now - this.lastSent < 1000 && this.lastWords.length === w.byteLength && Buffer.from(w.buffer, w.byteOffset, w.byteLength).equals(this.lastWords)) return;
         this.lastSent = now;
         this.gpu.frame(out);
-        this.lastWords = Buffer.from(Buffer.from(w.buffer, w.byteOffset, w.byteLength));
+        // a copy (the recorder is drawn on again), in a buffer kept from frame to frame: no new one per frame
+        const n = w.byteLength;
+        if (!this.lastBuf || this.lastBuf.length < n) this.lastBuf = Buffer.allocUnsafe(n + (n >> 2));
+        Buffer.from(w.buffer, w.byteOffset, n).copy(this.lastBuf, 0);
+        this.lastWords = this.lastBuf.slice(0, n);
         this._keep(name, out, softImage);
         this._stats();
     }
@@ -843,7 +858,11 @@ class Display {
 
     /** Remember the last frame: resent as keepalive, or drawn in software when the GPU goes. */
     _keep(name, r, softImage) {
-        const words = new Uint32Array(r.words());
+        // a copy, in a buffer kept from frame to frame (what reads it - keepalive, _lost, _softIfNoTick - reads it at once)
+        const src = r.words(), n = src.length;
+        if (!this.keepBuf || this.keepBuf.length < n) this.keepBuf = new Uint32Array(n + (n >> 2));
+        this.keepBuf.set(src, 0);
+        const words = this.keepBuf.subarray(0, n);
         this.last = {
             name, softImage, w: r.w, h: r.h,
             frame: { words: () => words, atlases: new Set(r.atlases), ramps: new Set(r.ramps), layersUsed: new Set(r.layersUsed || []), images: new Set(r.images || []) },

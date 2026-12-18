@@ -73,6 +73,8 @@ function setImage(id, w, h, data) {
 let layerSeq = 0;
 const layerById = new Map();
 
+const NO_OPTS = Object.freeze({});
+
 class Recorder {
     /**
      * w, h: logical size. opts.textScale: device pixels per logical pixel (text then uses the
@@ -245,7 +247,7 @@ class Recorder {
 
     /** Text; y is the baseline. Returns the width in logical px (as canvas.js). */
     text(str, x, y, size, c, opts) {
-        opts = opts || {};
+        opts = opts || NO_OPTS;
         const s = opts.literal ? String(str) : t(str), family = opts.font || 'label';
         const f = fonts.get(family, size * this.textScale, s);
         if (!f) return 0;
@@ -255,27 +257,31 @@ class Recorder {
         // One GLYPHS op per run of glyphs from the same atlas: a tall atlas (Korean) goes to the
         // renderer in pieces (fonts.piece), so one string can use several.
         this._grow(s.length * 12);
-        const fl = this.f, u = this.u, colour = pack(c);
+        const fl = this.f, u = this.u, colour = pack(c), glyphs = f.glyphs, q = glyphs[63], n = s.length;
         let i = this.n, head = -1, run = null, cnt = 0;
-        const close = () => {
-            const aid = atlasId(run, run.family || family); this.atlases.add(aid);
-            u[head] = OP.GLYPHS; u[head + 1] = aid; u[head + 2] = colour; u[head + 3] = cnt;
-        };
-        for (const ch of s) {
-            const cp = ch.codePointAt(0), g = f.glyphs[cp] || f.glyphs[63];
+        // the characters by index (a surrogate pair as one, as for...of reads them): no string made per character
+        for (let k = 0; k < n;) {
+            const cp = fonts.codeAt(s, k, n);
+            k += cp > 0xffff ? 2 : 1;
+            const gc = glyphs[cp], g = gc || q;
             if (!g) continue;
             const gx = g[0], gw = g[2], gh = g[3];
             if (gw && gh) {
-                const p = fonts.piece(f, f.glyphs[cp] ? cp : 63), gy = g[1] - (p.y0 || 0);
-                if (p !== run) { if (run) close(); run = p; head = i; i += 4; cnt = 0; }
+                const p = fonts.piece(f, gc ? cp : 63), gy = g[1] - (p.y0 || 0);
+                if (p !== run) { if (run) this._glyphRun(head, run, family, colour, cnt); run = p; head = i; i += 4; cnt = 0; }
                 fl[i++] = pen + g[4] * sc; fl[i++] = y + g[5] * sc; fl[i++] = gw * sc; fl[i++] = gh * sc;
                 fl[i++] = gx; fl[i++] = gy; fl[i++] = gx + gw; fl[i++] = gy + gh;
                 cnt++;
             }
             pen += g[6] * sc + sp;
         }
-        if (run) { close(); this.n = i; }
+        if (run) { this._glyphRun(head, run, family, colour, cnt); this.n = i; }
         return w;
+    }
+    /** The head of a GLYPHS op at word `head`: cnt glyphs of atlas piece `run` in colour. */
+    _glyphRun(head, run, family, colour, cnt) {
+        const u = this.u, aid = atlasId(run, run.family || family); this.atlases.add(aid);
+        u[head] = OP.GLYPHS; u[head + 1] = aid; u[head + 2] = colour; u[head + 3] = cnt;
     }
     textWidth(str, size, opts) {
         const s = opts && opts.literal ? String(str) : t(str), f = fonts.get((opts && opts.font) || 'label', size * this.textScale, s);

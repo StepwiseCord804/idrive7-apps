@@ -24,12 +24,30 @@ class ShiftShare {
         this.log = opts && opts.log;
         this.at = 0;
         this.warned = false;
+        this.made = false;
     }
 
-    /** The folder, made readable by all (0755; chmod as well: the umask may take bits off mkdir's mode). */
+    /**
+     * The folder, made readable by all (0755; chmod as well: the umask may take bits off mkdir's mode). Once: after
+     * that a write that fails makes it again and tries once more (the folder removed meanwhile).
+     */
     _folder() {
+        if (this.made) return;
         if (!fs.existsSync(this.dir)) fs.mkdirSync(this.dir, 0o755);
         fs.chmodSync(this.dir, 0o755);
+        this.made = true;
+    }
+
+    /** Whether write(values, false, now) would write now (a second since the last): the values needn't be built before. */
+    due(now) {
+        return (typeof now === 'number' ? now : Date.now()) - this.at >= EVERY_MS;
+    }
+
+    _put(tmp, now, values) {
+        this._folder();
+        fs.writeFileSync(tmp, JSON.stringify(Object.assign({ v: 1, t: now }, values)) + '\n', { mode: 0o644 });
+        fs.chmodSync(tmp, 0o644);
+        fs.renameSync(tmp, this.file);
     }
 
     /**
@@ -42,12 +60,14 @@ class ShiftShare {
         this.at = now;
         const tmp = this.file + '.' + process.pid + '.tmp';
         try {
-            this._folder();
-            fs.writeFileSync(tmp, JSON.stringify(Object.assign({ v: 1, t: now }, values)) + '\n', { mode: 0o644 });
-            fs.chmodSync(tmp, 0o644);
-            fs.renameSync(tmp, this.file);
+            try { this._put(tmp, now, values); } catch (e) {
+                if (!this.made) throw e;
+                this.made = false;
+                this._put(tmp, now, values);
+            }
             return true;
         } catch (e) {
+            this.made = false;
             try { fs.unlinkSync(tmp); } catch (e2) { /* not made */ }
             if (!this.warned && this.log) this.log.warn('shift.json: ' + e.message);
             this.warned = true;

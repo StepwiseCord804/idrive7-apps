@@ -66,7 +66,7 @@ class ShiftMap {
 
     _reset() {
         this.bins = []; for (let i = 0; i < NBINS; i++) this.bins.push([]);
-        this.ratios = {};               // gear -> { buf, med, rej }
+        this.ratios = {};               // gear -> { buf, sorted, med, rej }
         this.shift = {};                // gear -> rpm (known ones only)
         this.prev = null; this.gear = null; this.gearAt = 0;
         this.lastCalc = -Infinity; this.lastSave = -Infinity; this.dirty = false;
@@ -151,12 +151,28 @@ class ShiftMap {
         return null;
     }
 
-    _ratio(g) { if (!this.ratios[g]) this.ratios[g] = { buf: [], med: null, rej: 0 }; return this.ratios[g]; }
+    // sorted: buf's values in order, kept beside it so a new sample needn't sort all 50 (every sample at speed)
+    _ratio(g) { if (!this.ratios[g]) this.ratios[g] = { buf: [], sorted: [], med: null, rej: 0 }; return this.ratios[g]; }
 
     _median(r) {
-        if (!r.buf.length) { r.med = null; return; }
-        const a = r.buf.slice().sort((x, y) => x - y), m = a.length >> 1;
-        r.med = a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+        r.sorted = r.buf.slice().sort((x, y) => x - y);
+        this._mid(r);
+    }
+
+    _mid(r) {
+        const a = r.sorted, m = a.length >> 1;
+        r.med = !a.length ? null : a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+    }
+
+    /** k into buf (the oldest out past RATIO_N), sorted kept in step: a binary-search insert and one removal. */
+    _push(r, k) {
+        const a = r.sorted;
+        r.buf.push(k);
+        let lo = 0, hi = a.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] <= k) lo = mid + 1; else hi = mid; }
+        a.splice(lo, 0, k);
+        if (r.buf.length > RATIO_N) a.splice(a.indexOf(r.buf.shift()), 1);
+        this._mid(r);
     }
 
     _sample(t, g, k) {
@@ -165,13 +181,12 @@ class ShiftMap {
         if (!prev || t - prev.t > 500 || Math.abs(k - prev.k) / prev.k > RATIO_STEP) return;
         const r = this._ratio(g);
         if (r.med !== null && r.buf.length >= 5 && Math.abs(k - r.med) / r.med > RATIO_TOL) {
-            if (++r.rej >= RATIO_RESET) { r.buf.length = 0; r.med = null; r.rej = 0; this.log.info('shiftmap: gear ' + g + ' ratio relearning'); }
+            if (++r.rej >= RATIO_RESET) { r.buf.length = 0; r.sorted.length = 0; r.med = null; r.rej = 0; this.log.info('shiftmap: gear ' + g + ' ratio relearning'); }
             return;
         }
         r.rej = 0;
         const was = r.buf.length, old = r.med;
-        r.buf.push(k); if (r.buf.length > RATIO_N) r.buf.shift();
-        this._median(r);
+        this._push(r, k);
         // worth saving only while the gear is being learned or when its ratio really moves (0.2 %):
         // a steady cruise must not rewrite the file (flash wear)
         if (was < RATIO_KNOWN || old === null || Math.abs(r.med - old) / old > 0.002) this.dirty = true;

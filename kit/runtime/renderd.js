@@ -37,6 +37,9 @@ const CLAIM = 9, TOUCH = 105, CLOSED = 106;
 // mgu-render/1 (mgu-store native/mgu-render/PROTOCOL.md)
 const X = { MODE: 0x4d520001, GRAB: 0x4d520002, READY: 0x4d520101, STATE: 0x4d520102, CCU: 0x4d520103 };
 const X_MODE_LAYER = 1;
+// a renderer that stops reading while its socket stays open: frames past this many bytes still waiting in the socket
+// are skipped (the next one is whole) instead of piling up in the app's memory until the app manager stops it
+const MAX_QUEUED = 8 * 1024 * 1024;
 
 function msg(type, payload) {
     const len = payload ? payload.length : 0;
@@ -346,6 +349,7 @@ class RenderClient extends EventEmitter {
     /** Send a recorded frame (record.js Recorder). Returns false if not connected. */
     frame(r) {
         if (!this.ready || !this.placement) return false;
+        if (this.sock && this.sock.bufferSize > MAX_QUEUED) return false;
         this._ensureRes(r);
         this.waiting = true;
         return this._write(msg(M.FRAME, words(r.words())));

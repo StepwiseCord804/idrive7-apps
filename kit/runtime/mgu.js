@@ -86,11 +86,20 @@ function frameRefused(file, e) {
         fileLog('WARN', 'frames: the HMI refused one from RAM (' + (e && e.message || e) + '): written to the resource folder from now on');
     }
 }
+// the log's size as this process wrote it (null: not known yet): asked of the file only at the start and when it
+// says the log is over the limit, not with every line (two calls fewer per line; the same lines rotate it)
+let logSize = null;
+const LOG_MAX = 256 * 1024;
 function fileLog(level, msg) {
     try {
-        const st = fs.existsSync(LOG_FILE) ? fs.statSync(LOG_FILE) : null;
-        if (st && st.size > 256 * 1024) fs.renameSync(LOG_FILE, LOG_FILE + '.1');
-        fs.appendFileSync(LOG_FILE, new Date().toISOString() + ' ' + level + ' ' + msg + '\n');
+        if (logSize === null || logSize > LOG_MAX) {
+            const st = fs.existsSync(LOG_FILE) ? fs.statSync(LOG_FILE) : null;
+            logSize = st ? st.size : 0;
+            if (logSize > LOG_MAX) { fs.renameSync(LOG_FILE, LOG_FILE + '.1'); logSize = 0; }
+        }
+        const line = new Date().toISOString() + ' ' + level + ' ' + msg + '\n';
+        fs.appendFileSync(LOG_FILE, line);
+        logSize += Buffer.byteLength(line);
     } catch (e) { /* data dir not writable (host preview) */ }
 }
 // The SDK can swallow the first RHMI resource error and fail later with a misleading
@@ -443,6 +452,10 @@ class Ui {
             const t0 = Date.now(), first = !st.shown;
             const png = Buffer.isBuffer(frame) ? frame : frame.png();
             const t1 = Date.now();
+            // its pixels kept now, before the waits (the display plays its next frame into the same canvas), in the
+            // buffer the frame before last had (two kept from frame to frame, not a new 3 MB copy each)
+            let snap = null;
+            if (px) { snap = st.spare && st.spare.length === px.length ? st.spare : Buffer.allocUnsafe(px.length); px.copy(snap, 0); }
             file = writeFrame(file, png);
             if (first) log.info('image ' + name + ': png written ' + (Date.now() - t0) + ' ms');
             try { await rb.createResourceHandles([file]); } catch (e) { frameRefused(file, e); throw e; }
@@ -450,7 +463,7 @@ class Ui {
             if (first) log.info('image ' + name + ': handle ' + JSON.stringify(handle));
             await c.setValue(0, cell || 'Graphic', handle, 'Asset');
             this.timing.png += t1 - t0; this.timing.push += Date.now() - t1;       // for the loop's log line
-            if (px) { st.lastPx = Buffer.from(px); st.lastPush = Date.now(); }       // a copy: the canvas may be drawn on again
+            if (snap) { st.spare = st.lastPx; st.lastPx = snap; st.lastPush = Date.now(); }   // (a copy: the canvas is drawn on again)
             if (first) { st.shown = true; log.info('image ' + name + ': shown after ' + (Date.now() - t0) + ' ms'); }
             // keep the image on screen and the one before it (the HMI may still show it while it
             // loads this one); release anything older
@@ -847,16 +860,21 @@ async function runInner(impl) {
         /**
          * Run fn while screen `stateName` is visible: once per screen refresh (up to 60 fps)
          * when the GPU renderer shows it, else about `fps` times a second.
+         * opts.maxFps: at most that many a second on either (a page that changes a few times a second need not be
+         * asked 60 times); a kick() still runs at once.
          */
-        loop(stateName, fps, fn) {
+        loop(stateName, fps, fn, opts) {
             canDraw();
-            let timer = null, on = false, running = false, frames = 0, spent = 0;
+            let timer = null, on = false, running = false, frames = 0, spent = 0, lastT = 0;
+            const minGap = opts && opts.maxFps > 0 ? 1000 / opts.maxFps : 0;
+            // ms until the next frame may start (maxFps), counted from when the last one started
+            const early = () => (minGap ? Math.max(0, lastT + minGap - Date.now()) : 0);
             const gpuOn = () => display.active(stateName);
             const tick = async () => {
                 timer = null;
                 if (!on || running) return;
                 running = true;
-                const t0 = Date.now();
+                const t0 = lastT = Date.now();
                 try { await fn(); } catch (e) { log.error('loop ' + stateName, e); }
                 running = false;
                 const dt = Date.now() - t0;
@@ -877,14 +895,16 @@ async function runInner(impl) {
                     // the renderer sends a tick when it can take the next frame; if this frame was
                     // not sent (unchanged), look again shortly
                     // (a tick normally follows a sent frame; 250 ms is the safety net if none comes)
-                    timer = setTimeout(tick, display.gpu.waiting ? 250 : 16);
-                } else timer = setTimeout(tick, Math.max(15, 1000 / fps - (dt || 0)));
+                    timer = setTimeout(tick, Math.max(display.gpu.waiting ? 250 : 16, early()));
+                } else timer = setTimeout(tick, Math.max(15, 1000 / fps - (dt || 0), early()));
             };
             display.onTick(() => {
                 // a tick from the renderer, or the renderer went away (then back to the timer)
                 if (!on || running) return;
                 if (timer !== null) { clearTimeout(timer); timer = null; }
-                if (gpuOn()) tick(); else schedule(0);
+                if (!gpuOn()) schedule(0);
+                else if (early() > 0) timer = setTimeout(tick, early());      // (maxFps: the frame when it may come)
+                else tick();
             });
             const set = (v) => {
                 on = v;
