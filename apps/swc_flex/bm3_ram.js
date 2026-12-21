@@ -14,7 +14,10 @@
  *            With null the app still reads it and its Source page shows every way the bytes could be a
  *            percentage: the one that matches your flex gauge is the type to set here.
  */
+// The owner's car (MG1, bootmod3 control block at 0x60038000): E% as one byte, the percentage itself, at
+// 0x60038096 (block + 0x096); the same value is also at 0x60038140 (block + 0x140). Read: the first.
 module.exports = {
-    address: null,
-    type: null,
+    address: '0x60038096',
+    type: 'u8',
+    exact: true,
 };
