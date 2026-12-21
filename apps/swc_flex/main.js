@@ -30,7 +30,7 @@ const { ReadOnlyDiag } = require('./kit/readonly-diag');
 const { SOURCES: STANDARD, DME, EthanolReader, ramSource } = require('./ethanol');
 const BLK = require('./bm3_blocks');
 const { Bm3Finder, hex } = require('./bm3find');
-// bootmod3's RAM channel: its address set in bm3_ram.js, or found by bm3find.js (setRam()); asked first
+// bootmod3's RAM channel: its address set in bm3_ram.js, or found by bm3find.js (useRam()); asked first
 const SET_RAM = (() => { try { return ramSource(require('./bm3_ram')); } catch (e) { return null; } })();
 let RAM = SET_RAM;
 let SOURCES = RAM ? [RAM].concat(STANDARD) : STANDARD;
@@ -83,7 +83,7 @@ mgu.run({
         // channel's address when set by hand in bm3_ram.js. Nothing else, and never more than 64 bytes a read.
         const memory = [{ target: DME, from: BLK.MARKER, length: 0xFF, piece: 0x40 }]
             .concat(BLK.BLOCKS.map((b) => ({ target: DME, from: b.base, length: BLK.BLOCK_SIZE, piece: 0x40 })));
-        if (SET_RAM) memory.push({ target: DME, address: SET_RAM.address, size: SET_RAM.size });
+        if (SET_RAM) [SET_RAM, SET_RAM.copy].forEach((m) => { if (m) memory.push({ target: DME, address: m.address, size: m.size }); });
         const link = new ReadOnlyDiag(ctx.signals, log, { memory });
         link.init().then(() => log.info('diagnostic link ready'), (e) => log.warn('diagnostic link: ' + e));
         const READ_MS = 1500;
@@ -97,21 +97,27 @@ mgu.run({
         // the setting: 'auto', 'manual' or a source's key; anything else (a choice an older version had) is Auto
         const sourceSet = () => { const s = settings.get('source'); return s === 'manual' || byKey(s) ? s : 'auto'; };
         // (by hand: the DME is still asked, as Auto, so the Source page shows what it says)
-        const reader = new EthanolReader(read, { prefer: () => (sourceSet() === 'manual' ? 'auto' : sourceSet()), sources: SOURCES });
+        const reader = new EthanolReader(read, { prefer: () => (sourceSet() === 'manual' ? 'auto' : sourceSet()), sources: SOURCES, looking: () => instead() && !RAM });
 
         /* ---------- finding E% in bootmod3's memory (bm3find.js): from the value set by hand, right after it's set ---------- */
         const finder = new Bm3Finder((s) => read({ sid: 0x23, data: s.data, ram: true }), { file: path.join(ctx.dataDir, 'bm3find.json'), log }).load();
-        function setRam(found) {
-            const src = ramSource({ address: hex(found.address), type: found.type, exact: true });
-            if (!src) return;
-            RAM = src; SOURCES = [RAM].concat(STANDARD);
-            reader.sources = SOURCES; reader.reprobe();
+        const setAt = SET_RAM ? SET_RAM.address : null;
+        /** The channel read from now on: the one set in bm3_ram.js, the one found, or none (bm3find.js place()). */
+        function useRam() {
+            const at = finder.place(setAt);
+            RAM = at === 'set' ? SET_RAM : at ? ramSource({ address: hex(at.address), type: at.type, exact: true }) : null;
+            SOURCES = RAM ? [RAM].concat(STANDARD) : STANDARD;
+            reader.setSources(SOURCES);
         }
-        if (!SET_RAM && finder.status().found) setRam(finder.status().found);
+        useRam();
+        /** looking for the place instead of the one set in bm3_ram.js */
+        const instead = () => setAt !== null && finder.place(setAt) !== 'set';
+        const findAgain = () => { if (setAt !== null) finder.lookAgain(setAt); else finder.forget(); useRam(); return render(); };
+        const backToSet = () => { finder.forget(); useRam(); settings.set('source', 'auto'); return render(); };
         let findTimer = null, findPending = false;
         /** a scan soon after the value set by hand changed (the driver has just read the gauge) */
         function findSoon() {
-            if (SET_RAM || finder.status().found || settings.get('source') !== 'manual') return;
+            if (RAM || settings.get('source') !== 'manual') return;
             if (findTimer) clearTimeout(findTimer);
             findTimer = setTimeout(async () => {
                 findTimer = null;
@@ -120,7 +126,7 @@ mgu.run({
                 if (!shown) { findPending = true; return; }
                 const st = await finder.scan(num('manualE', 10));
                 if (st.found) {
-                    setRam(st.found);
+                    useRam();
                     settings.set('source', 'auto');          // found: read automatically from now on
                     log.info('E% found in bootmod3\'s memory at ' + hex(st.found.address) + ': reading it');
                 }
@@ -282,11 +288,12 @@ mgu.run({
                     if (!RAM && !finder.status().found && finder.status().count > 1) {
                         const fs1 = await finder.watch();
                         if (fs1.found) {                // the one live value: read it from now on
-                            setRam(fs1.found);
+                            useRam();
                             settings.set('source', 'auto');
                             log.info('E% found in bootmod3\'s memory at ' + hex(fs1.found.address) + ' (the one live value): reading it');
                         }
                     }
+                    // (the channel just found: its reading comes with the next look)
                     const cur = reader.current();
                     if (cur && cur.at > Date.now() - 1000 && sourceSet() !== 'manual') stations.reading(cur.value, cur.at);
                     // the intake air for Send Check (one short request with the E% one)
@@ -337,6 +344,12 @@ mgu.run({
             const ok = SOURCES.map((s) => reader.results[s.key]).filter((x) => x && x.state === 'ok');
             return ok.length > 0 && ok.every((x) => x.value === 0);
         };
+        /** Why bootmod3's channel isn't believed (its two copies apart, or no percentage there), or null. */
+        const ramOff = () => {
+            const x = RAM && !demo() && reader.results.RAM;
+            return !x ? null : x.state === 'mismatch' ? 'bootmod3\'s two E% copies disagree (' + x.first + ' and ' + (x.copy === null ? 'no %' : x.copy) + ').'
+                : x.state === 'bad' ? 'bootmod3\'s E% address holds no percentage.' : null;
+        };
         const setManual = () => { settings.set('source', 'manual'); return render(); };
         const stepE = (by) => () => { settings.set('manualE', Math.max(0, Math.min(100, Math.round(num('manualE', 10)) + by))); return render(); };
 
@@ -359,6 +372,9 @@ mgu.run({
                     G.button(cv, t, 64, 400, 120, 64, '-', stepE(-1), { key: 'e-minus' });
                     G.button(cv, t, 624, 400, 120, 64, '+', stepE(1), { key: 'e-plus' });
                     cv.text('Set it to what your flex gauge shows', 404, 444, 20, t.dim, { align: 'center' });
+                } else if (ramOff()) {
+                    cv.text(ramOff(), 404, 414, 21, t.warn, { align: 'center', font: 'bold' });
+                    cv.text('A bootmod3 update may have moved it: Find page, Find again.', 404, 442, 18, t.dim, { align: 'center' });
                 } else if (zeroOnly() && !r.demo) {
                     cv.text('The DME answers 0 %. Does your flex gauge show more?', 404, 414, 21, t.warn, { align: 'center', font: 'bold' });
                     cv.text('Then your tune keeps the sensor\'s reading to itself (bootmod3 does).', 404, 442, 18, t.dim, { align: 'center' });
@@ -366,10 +382,13 @@ mgu.run({
                 }
             } else {
                 const tried = SOURCES.some((s) => reader.results[s.key]);
-                cv.text(tried ? 'The DME reports no E%' : 'Reading the DME...', 404, 230, 34, tried ? t.warn : t.dim, { align: 'center', font: 'bold' });
+                const look = instead() && !RAM;
+                cv.text(look ? 'Looking for E%' : tried ? 'The DME reports no E%' : 'Reading the DME...', 404, 230, 34, tried ? t.warn : t.dim, { align: 'center', font: 'bold' });
                 if (tried) {
-                    cv.text('Neither identifier 550D nor OBD-II PID 52 answered with a value.', 404, 280, 20, t.dim, { align: 'center' });
-                    cv.text('Ignition on? The Source page shows what each one answered.', 404, 310, 20, t.dim, { align: 'center' });
+                    const off = ramOff();
+                    cv.text(off || (look ? 'Set it by hand to what your flex gauge shows now: the app then' : RAM ? 'bootmod3\'s E% channel didn\'t answer.' : 'Neither identifier 550D nor OBD-II PID 52 answered with a value.'), 404, 280, 20, off ? t.warn : t.dim, { align: 'center' });
+                    cv.text(off ? 'A bootmod3 update may have moved it: Find page, Find again.' : look ? 'finds the new place in bootmod3\'s memory (Find page).' : 'Ignition on? The Source page shows what each one answered.', 404, 310, 20, t.dim, { align: 'center' });
+                    G.button(cv, t, 254, 350, 300, 56, 'Set by hand', setManual, { key: 'to-manual' });
                 }
             }
 
@@ -521,10 +540,15 @@ mgu.run({
                     if (res.state === 'ok') { state = 'answers ' + res.value + ' %'; col = t.ok || t.text; }
                     else if (res.state === 'refused') { state = 'refused: ' + (NRC[res.nrc] || 'NRC ' + res.nrc); col = t.warn; }
                     else if (res.state === 'none') { state = 'no answer'; col = t.warn; }
+                    else if (res.state === 'mismatch') { state = 'copies disagree: ' + res.first + ' / ' + (res.copy === null ? 'no %' : res.copy); col = t.warn; }
                     else if (res.state === 'raw') { state = 'answers: set its type (below)'; col = t.text; }
                     else { state = 'unexpected reply'; col = t.warn; }
                 }
-                if (s.ram && res && res.candidates) {
+                if (s.copy) {
+                    const c = !res || res.copy === undefined ? 'not compared yet' : res.state === 'mismatch' ? 'reply ' + res.copyRaw + ': not the same, so neither is used'
+                        : res.copy === null ? 'no answer' : res.copy + ' %, agrees';
+                    cv.text('second copy at ' + hex(s.copy.address) + ': ' + c, 48, y + 74, 17, res && res.state === 'mismatch' ? t.warn : t.dim, { literal: true });
+                } else if (s.ram && res && res.candidates) {
                     // every way the bytes could be a percentage: the one matching the flex gauge is bm3_ram.js's type
                     const list = res.candidates.map((c) => c.type + ' ' + c.value + '%').join('  ·  ');
                     cv.text('could be: ' + (list || 'no reading in 0-100 %') + (s.type ? '  (type: ' + s.type + ')' : ''), 48, y + 74, 17, t.dim, { literal: true });
@@ -546,7 +570,7 @@ mgu.run({
                 cv.text('Find E% in bootmod3\'s memory', 48, y + 14, 26, t.text, { font: 'bold' });
                 const head = st.state === 'error' ? st.why : st.state === 'not yet' ? (settings.get('source') === 'manual'
                     ? 'set By hand to your flex gauge now (- then + if it already is): a look 15 s later' : 'set Read E% from to By hand, then to what your flex gauge shows')
-                    : st.state === 'none' ? 'no place matched every value: Start again, or set bm3_ram.js'
+                    : st.state === 'none' ? 'no place matched every value: Start again'
                     : st.state === 'one' ? 'one place left: confirmed by your next fill-up\'s value'
                     : st.count + ' places match: your next fill-up\'s value narrows them';
                 cv.text(head, 1552, y + 14, 22, st.state === 'error' || st.state === 'none' ? t.warn : t.dim, { align: 'right', font: 'bold' });
@@ -554,7 +578,7 @@ mgu.run({
                     + (st.scans ? '  ·  ' + st.scans + ' looks, E' + Math.round(st.span) + ' apart' : '')
                     + (st.sample.length ? '  ·  e.g. ' + st.sample.slice(0, 3).map((c) => hex(c.address) + ' ' + c.type + ' ' + c.value + '%').join(', ') : '');
                 cv.text(where, 48, y + 46, 17, t.dim, { literal: true });
-                if (st.scans || st.state === 'error') G.button(cv, t, 1352, y + 30, 200, 40, 'Start again', () => { finder.forget(); return render(); }, { key: 'find-forget', confirm: true });
+                if (st.scans || st.state === 'error') G.button(cv, t, 1352, y + 30, 200, 40, 'Start again', findAgain, { key: 'find-forget', confirm: true });
             }
             cv.text('Reading only, nothing is written. Ignition on: the DME doesn\'t answer while the car sleeps. Close the app while flashing the DME.', 48, p.y + p.h - 20, 18, t.dim);
         }
@@ -565,21 +589,23 @@ mgu.run({
             const p = G.panel(cv, t, 24, G.TOP, 1552, bottom - G.TOP - 8, 'Find E% in bootmod3\'s memory');
             const pick = (key) => () => {
                 const f = finder.pick(key);
-                if (f) { setRam(f); settings.set('source', 'auto'); log.info('E% picked in bootmod3\'s memory at ' + hex(f.address)); }
+                if (f) { useRam(); settings.set('source', 'auto'); log.info('E% picked in bootmod3\'s memory at ' + hex(f.address)); }
                 return render();
             };
             const found = st.found, foundKey = found && st.base !== null && st.base !== undefined ? (found.address - st.base) + ':' + found.type : null;
             if (RAM) {
                 const how = !found ? '' : found.picked ? ', picked by you' : found.auto ? ', found by itself' : ', confirmed across fill-ups';
-                const r = reader.results.RAM;
-                cv.text('Reading E% from ' + RAM.label + ' (' + (RAM.type || 'type not set') + ')' + how
-                    + (r && r.state === 'ok' ? ': ' + r.value + ' % now' : ''), 48, G.TOP + 76, 20, t.ok || t.text, { font: 'bold', literal: true });
-                G.button(cv, t, 1352, G.TOP + 6, 200, 44, 'Start again', () => { finder.forget(); if (!SET_RAM) { RAM = null; SOURCES = STANDARD; reader.sources = SOURCES; reader.reprobe(); } return render(); }, { key: 'find-reset', confirm: true });
+                const r = reader.results.RAM, off = ramOff();
+                cv.text(off ? off + ' Find again looks for the new place.' : 'Reading E% from ' + RAM.label + ' (' + (RAM.type || 'type not set') + ')' + how
+                    + (r && r.state === 'ok' ? ': ' + r.value + ' % now' : ''), 48, G.TOP + 76, 20, off ? t.warn : t.ok || t.text, { font: 'bold', literal: true });
+                G.button(cv, t, 1352, G.TOP + 6, 200, 44, instead() || setAt === null ? 'Start again' : 'Find again', findAgain, { key: 'find-reset', confirm: true });
             } else {
                 const head = st.state === 'error' ? st.why : st.count === null ? 'Set Read E% from to By hand, then to what your flex gauge shows (- then + if it already does).'
                     : 'Picked by itself when exactly one moves like a sensor (about a minute with the app open). Or Use the one that follows your gauge.';
                 cv.text(head, 48, G.TOP + 76, 18, st.state === 'error' ? t.warn : t.dim, { literal: true });
             }
+            // looked for instead of the address in bm3_ram.js: the way back to it
+            if (instead()) G.button(cv, t, 1072, G.TOP + 6, 264, 44, 'Use ' + hex(setAt), backToSet, { key: 'find-back', confirm: true });
             if (st.count) {
                 cv.text('bootmod3 build ' + st.rom + '  ·  block ' + hex(st.base) + '  ·  ' + st.count + ' places'
                     + (typeof finder.s.e === 'number' ? ' read like E' + Math.round(finder.s.e) : ' match') + ', their values now', 48, G.TOP + 104, 17, t.dim, { literal: true });

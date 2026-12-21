@@ -208,6 +208,129 @@ test('reader: with a RAM channel, Auto uses it first when it reads above 0 %', a
     await r.poll();
     eq(asked.RAM, 2, 'then read alone');
 });
+/** The owner's channel and its second copy, over a fake DME: ram / copy are the replies (or functions of the ask's number). */
+function twoCopies(ram, copy, std) {
+    const src = ramSource({ address: '0x60038096', type: 'u8', exact: true, copy: '0x60038140' });
+    const asked = { RAM: 0, COPY: 0 };
+    const val = (a, n) => (typeof a === 'function' ? a(n) : a);
+    const read = (s) => {
+        if (s.address === 0x60038140) return Promise.resolve(val(copy, ++asked.COPY));
+        if (s.address === 0x60038096) return Promise.resolve(val(ram, ++asked.RAM));
+        return Promise.resolve(s.key === '550D' ? ok550(std || 0) : s.key === 'OBD52' ? okObd(0) : null);
+    };
+    return { r: new EthanolReader(read, { prefer: () => 'auto', sources: [src].concat(SOURCES) }), src, asked };
+}
+test('RAM channel: a second copy has its own one-byte read; a bad copy address: none', () => {
+    const { src } = twoCopies();
+    eq(src.data, [0x14, 0x60, 0x03, 0x80, 0x96, 1]);
+    eq([src.copy.data, src.copy.ram], [[0x14, 0x60, 0x03, 0x81, 0x40, 1], true]);
+    eq(ramSource({ address: '0x60038096', type: 'u8', exact: true }).copy, null);
+    eq(ramSource({ address: '0x60038096', type: 'u8', exact: true, copy: 'nonsense' }).copy, null);
+});
+test('bm3_ram.js: the owner\'s two addresses, one byte each', () => {
+    const src = ramSource(require(path.join(APP, 'bm3_ram')));
+    eq([src.address, src.size, src.type, src.copy.address, src.copy.size], [0x60038096, 1, 'u8', 0x60038140, 1]);
+});
+test('reader: both copies agree: the first one\'s value is the reading', async () => {
+    const { r } = twoCopies([0x63, 31], [0x63, 32]);
+    eq(await r.poll(), 'RAM');
+    eq([r.current().value, r.results.RAM.copy], [31, 32]);
+});
+test('reader: the copies disagree (the address moved): not believed, and the DME\'s 0 % isn\'t shown instead', async () => {
+    const { r } = twoCopies([0x63, 77], [0x63, 3]);
+    eq(await r.poll(), null);
+    eq(r.current(), null, 'no reading rather than a wrong one');
+    eq([r.results.RAM.state, r.results.RAM.first, r.results.RAM.copy], ['mismatch', 77, 3]);
+});
+test('reader: a second copy that is no percentage counts as disagreeing', async () => {
+    const { r } = twoCopies([0x63, 12], [0x63, 0xFF]);
+    eq(await r.poll(), null);
+    eq(r.results.RAM.state, 'mismatch');
+});
+test('reader: the copies disagree, another source reads above 0 %: that one is used', async () => {
+    const { r } = twoCopies([0x63, 77], [0x63, 3], 80);
+    eq(await r.poll(), '550D');
+});
+test('reader: a disagreement once (the value changing between the two reads) is asked again, or passes', async () => {
+    const a = twoCopies([0x63, 40], (n) => [0x63, n === 1 ? 10 : 40]);
+    eq(await a.r.poll(), 'RAM', 'in a probe: asked once more');
+    const b = twoCopies([0x63, 40], (n) => [0x63, n === 2 ? 10 : 40]);
+    await b.r.poll(); await b.r.poll();
+    eq([b.r.using, b.r.fails, b.r.current().value], ['RAM', 1, 40]);
+    await b.r.poll();
+    eq([b.r.using, b.r.fails], ['RAM', 0]);
+});
+test('reader: the second copy gives no answer: the first still counts; cancelled: no news', async () => {
+    const a = twoCopies([0x63, 31], null);
+    eq(await a.r.poll(), 'RAM');
+    eq([a.r.current().value, a.r.results.RAM.copy], [31, null]);
+    const b = twoCopies([0x63, 31], undefined);
+    await b.r.poll();
+    eq(b.r.results.RAM, undefined);
+});
+test('reader: bootmod3\'s channel gives no answer: the DME\'s own 0 % isn\'t taken for the fuel; it comes back by itself', async () => {
+    const { r } = twoCopies((n) => (n <= 2 ? null : [0x63, 31]), [0x63, 31]);
+    eq(await r.poll(), null);
+    eq(r.current(), null);
+    eq(await r.poll(), 'RAM');
+    eq(r.current().value, 31);
+});
+test('reader: other sources set: a reading of one that is gone goes too, also one still on its way', async () => {
+    const { r } = twoCopies([0x63, 31], [0x63, 31], 80);
+    await r.poll();
+    eq(r.current().source, 'RAM');
+    r.setSources(SOURCES);
+    eq([r.current(), r.using, r.results.RAM], [null, null, undefined]);
+    eq(await r.poll(), '550D');
+    // the channel's reply arrives after the change
+    let answer = null;
+    const b = twoCopies(() => null, [0x63, 31], 80);
+    const std = b.r.read;
+    b.r.read = (s) => (s.ram && !s.copy ? std(s) : s.ram ? new Promise((res) => { answer = () => res([0x63, 31]); }) : std(s));
+    const going = b.r.poll();
+    b.r.setSources(SOURCES);
+    answer();
+    await going;
+    eq([b.r.results.RAM, b.r.using === 'RAM', b.r.current() && b.r.current().source === 'RAM'], [undefined, false, false]);
+});
+test('reader: a channel just found: the 0 % read before it isn\'t the reading any more', async () => {
+    const r = new EthanolReader(fakeDme({ '550D': ok550(0), OBD52: okObd(0) }).read, { prefer: () => 'auto' });
+    await r.poll();
+    eq(r.current().value, 0);
+    r.setSources([twoCopies().src].concat(SOURCES));
+    eq(r.current(), null);
+});
+test('reader: looking for the tune\'s channel: the DME\'s 0 % isn\'t a reading, more than 0 is', async () => {
+    let looking = true;
+    const opts = { prefer: () => 'auto', looking: () => looking };
+    const r = new EthanolReader(fakeDme({ '550D': ok550(0), OBD52: okObd(0) }).read, opts);
+    eq([await r.poll(), r.current()], [null, null]);
+    looking = false;
+    eq([await r.poll(), r.current().value], ['550D', 0]);
+    looking = true;
+    eq(await new EthanolReader(fakeDme({ '550D': ok550(80), OBD52: okObd(0) }).read, opts).poll(), '550D');
+});
+test('bm3find: which place is read: the one set in bm3_ram.js, until looked for again; then the one found', async () => {
+    const SET = 0x60038096, fs = memFs(), m = fakeMemory({ e: 9.8 });
+    // a place found before the address was set doesn't replace it
+    fs.files['/w'] = JSON.stringify({ rom: 'R4C9L8S02KTYZ1', base: 0x4005E000, candidates: ['150:u8'], lo: 10, hi: 10, scans: 1, found: { address: 0x4005E096, type: 'u8' }, at: 0, e: 10 });
+    let f = new Bm3Finder(m.read, { fs, file: '/w' }).load();
+    eq(f.place(SET), 'set');
+    eq(f.place(null), { address: 0x4005E096, type: 'u8' }, 'nothing set: the one found');
+    // looked for again: from nothing, the build read anew (a bootmod3 update moves the block)
+    f.lookAgain(SET);
+    eq([f.place(SET), f.status().count, f.status().rom], [null, null, null]);
+    await f.scan(10);
+    eq(f.status().base, 0x60038000);
+    f = new Bm3Finder(m.read, { fs, file: '/w' }).load();
+    eq(f.place(SET), null, 'still looking after a restart');
+    f.pick('418:u8_255');
+    f = new Bm3Finder(m.read, { fs, file: '/w' }).load();
+    eq(f.place(SET).address, 0x600381A2, 'the one found is read, also after a restart');
+    eq(f.place(0x60038200), 'set', 'a new address set in bm3_ram.js: that one');
+    f.forget();
+    eq(f.place(SET), 'set', 'forgotten: back to the one set');
+});
 /** A fake DME memory: the marker and a bootmod3 block (at 0x60038000) with the ethanol value at +0x1A2 (u8 x 100/255),
  * answering 23 reads; maxPiece: longer reads are refused (NRC 0x10). */
 function fakeMemory(opts) {

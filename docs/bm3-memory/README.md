@@ -36,6 +36,7 @@ Offsets are from the control block. **confirmed**: used by published code on car
 | `+0x099` | 1 | u8 | Burbles on | 0 off, 1 on | MEVD17, MG1 | confirmed |  | BM3 Live (ezl0l), Live Adjustments |
 | `+0x100` | 24 | s8[24] | Burble timing table (KF_DZWMIN_SPORT_SOT) | raw = -(aggression x 2): aggression 0-12 in 0.5 steps | MG1 | confirmed |  | BM3 Live (ezl0l), Live Adjustments |
 | `+0x116` | 24 | s8[24] | Burble timing table (KF_DZWMIN_SPORT_SOT) | raw = -(aggression x 2) | MEVD17 | confirmed |  | BM3 Live (ezl0l), Live Adjustments |
+| `+0x140` | 1 | u8 | Flex Ethanol % (second copy) | % | MG1 | likely | R4C9L8S02: the same E% as 0x096, as the car's owner found it. Not yet seen to follow an E85 fill-up (then: confirmed) | Flex Fuel app (this repository), read-only |
 
 ## Adding what you found
 

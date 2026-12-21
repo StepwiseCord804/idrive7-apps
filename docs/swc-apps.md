@@ -222,6 +222,13 @@ then shows every way its bytes could be a percentage; set `type` to the one that
 still, bootmod3 could write E% into the DME's standard ethanol value (`550D` / OBD-II PID 52): *Auto* reads
 that with no change at all.
 
+**Set now, for the owner's car:** `0x60038096`, with a second copy of the same value at `0x60038140`
+(`copy`). Both are read each time. If they differ by more than 3 %, or one holds no percentage, a bootmod3
+update has moved them (or it's another build): the app then shows **no** E% rather than a wrong one, says so on
+the Ethanol, Source and Find pages, and doesn't take the DME's own 0 % for the fuel either. **Find again** on
+the Find page then looks for the new place as above, from nothing. What it finds is used instead of the set
+address until **Use 0x60038096** there, or until a new address is set in `bm3_ram.js`.
+
 **Not possible: the sensor's own CAN frame.** The kit's ethanol analyser sends E% on CAN (ID `0x0EC`, or
 `0x0ED`, byte 0 = %) to the DME. The head unit isn't on that bus: it gets only the signals BMW's gateway
 passes on, and apps have no raw CAN access.

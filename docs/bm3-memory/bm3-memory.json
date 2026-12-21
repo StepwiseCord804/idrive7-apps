@@ -275,6 +275,22 @@
       "source": "BM3 Live (ezl0l), Live Adjustments"
     },
     {
+      "offset": "0x140",
+      "size": 1,
+      "type": "u8",
+      "name": "Flex Ethanol % (second copy)",
+      "unit": "%",
+      "families": [
+        "MG1"
+      ],
+      "status": "likely",
+      "builds": [
+        "R4C9L8S02"
+      ],
+      "seen": "the same E% as 0x096, as the car's owner found it. Not yet seen to follow an E85 fill-up (then: confirmed)",
+      "source": "Flex Fuel app (this repository), read-only"
+    },
+    {
       "offset": "0x029",
       "size": 1,
       "type": "u8",
